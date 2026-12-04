@@ -8,9 +8,9 @@ requires-python = ">=3.10"
 dependencies = [
     "openenv-core>=0.2.0",
     "openra-rl-util>=0.1.0",
-    "grpcio>=1.60.0",
-    "grpcio-tools>=1.60.0",
-    "protobuf>=4.25.0",
+    "grpcio>=1.85.4",
+    "grpcio-tools>=1.85.4",
+    "protobuf>=7.35.1",
     "pydantic>=2.0.0",
     "fastapi>=0.100.0",
     "uvicorn>=0.20.0",
@@ -35,6 +35,9 @@ training = [
     "trl>=0.7.0",
     "torch>=2.0.0",
     "transformers>=4.30.0",
+]
+jepa = [
+    "torch>=2.0.0",
 ]
 
 [build-system]

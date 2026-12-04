@@ -6,8 +6,10 @@ computes rewards, and exposes MCP tools for LLM agents.
 """
 
 import asyncio
+import base64
 import logging
 import os
+import struct
 import sys
 import threading
 import time
@@ -44,6 +46,7 @@ from openra_env.models import (
     UnitInfoModel,
 )
 from openra_env.config import OpenRARLConfig, load_config, should_register_tool
+from openra_env.jepa.recording import TrajectoryRecorder
 from openra_env.reward import OpenRARewardFunction, RewardWeights
 from openra_env.server.bridge_client import BridgeClient, commands_to_proto, observation_to_dict
 # grpc_worker removed: per-session channels + asyncio.to_thread
@@ -182,6 +185,10 @@ class OpenRAEnvironment(MCPEnvironment):
 
     SUPPORTS_CONCURRENT_SESSIONS = True
 
+    # Class-level default so partially-initialized test doubles / old pickles
+    # that bypass __init__ still behave as "recording disabled".
+    _recorder: Optional["TrajectoryRecorder"] = None
+
     # Limit concurrent .NET process launches across all sessions in this
     # container. OpenRA's JIT compilation is CPU-intensive; launching too
     # many simultaneously causes starvation and startup timeouts.
@@ -296,6 +303,11 @@ class OpenRAEnvironment(MCPEnvironment):
         self._prev_unit_ids: dict[int, str] = {}  # actor_id → type for loss detection
         self._enemy_ever_seen: bool = False  # suppress NO SCOUTING after first contact
         self._accumulated_reward_vector: dict[str, float] = {}  # running sum of reward vector
+
+        # Action-conditioned trajectory recording for world-model training.
+        self._recorder: Optional[TrajectoryRecorder] = None
+        if cfg.recording.enabled:
+            self._recorder = TrajectoryRecorder(cfg.recording, log=logger)
 
         # Planning phase configuration (from unified config)
         self._planning_enabled = cfg.planning.enabled
@@ -1424,10 +1436,12 @@ class OpenRAEnvironment(MCPEnvironment):
         # ── Action Tools (advance game state) ────────────────────────────
 
         @configurable_tool
-        def advance(ticks: int = 1) -> dict:
+        def advance(ticks: int = 500) -> dict:
             """Advance the game by N ticks at accelerated speed (~25 ticks = 1 game-second).
-            Production, movement, combat, and building auto-placement all require
-            game time to progress — nothing happens without calling advance().
+            Defaults to 500 (the max per call); pass a smaller value when waiting for
+            a specific short event. Production, movement, combat, and building
+            auto-placement all require game time to progress — nothing happens
+            without calling advance().
             Also triggers auto-placement of buildings queued via build_and_place().
             Typical build times: power plant ~300 ticks, barracks ~500 ticks,
             war factory ~750 ticks. Returns updated game summary.
@@ -1437,7 +1451,8 @@ class OpenRAEnvironment(MCPEnvironment):
                 enabled_interrupts: Signal names to check, e.g. ["enemy_spotted", "building_discovered"].
                 If an interrupt fires, advance ends early with 'interrupted' and 'interrupt_reason' in result."""
             requested = ticks
-            ticks = max(1, min(ticks, 50))  # clamp to [1, 50] — keep each gRPC call <2s even at high game ticks
+            ticks = max(1, min(ticks, 500))  # clamp to [1, 500] — keep each gRPC call bounded
+            pre_obs = env._last_obs
             try:
                 # Server-side interrupt detection: check every 25 ticks.
                 # AllCells LINQ removed from CheckInterrupts(), only runs once
@@ -1455,6 +1470,26 @@ class OpenRAEnvironment(MCPEnvironment):
                 )
                 obs_dict = observation_to_dict(proto_obs)
                 env._last_obs = obs_dict
+                if env._recorder is not None:
+                    try:
+                        env._recorder.record(
+                            pre_obs,
+                            obs_dict,
+                            commands=[],
+                            requested_ticks=ticks,
+                            engine_reward=float(obs_dict.get("reward", 0.0) or 0.0),
+                            command_source="advance",
+                            interrupted=bool(obs_dict.get("interrupted", False)),
+                            interrupt_reason=obs_dict.get("interrupt_reason", ""),
+                        )
+                        if obs_dict.get("done"):
+                            env._recorder.end_episode(
+                                result=obs_dict.get("result", ""),
+                                status="done",
+                            )
+                    except Exception:
+                        # Recording must never break gameplay.
+                        logger.exception("Trajectory recording failed (advance)")
             except Exception:
                 obs_dict = env._last_obs
                 if obs_dict is None or not obs_dict.get("done"):
@@ -1814,7 +1849,19 @@ class OpenRAEnvironment(MCPEnvironment):
                 return {"error": f"Unit {unit_id} not found. It may have been destroyed.",
                         "your_units": [{"id": u["actor_id"], "type": u["type"]} for u in units[:20]]}
             commands = [CommandModel(action=ActionType.DEPLOY, actor_id=unit_id)]
-            return env._execute_commands(commands)
+            before_buildings = len(obs.get("buildings", []))
+            result = env._execute_commands(commands)
+            # Deployment is not instant. Advance a short window so the
+            # returned observation shows the deployed building instead of the
+            # still-deploying unit, otherwise agents tend to repeat the order.
+            if "own_buildings" in result:
+                for _ in range(25):
+                    if result.get("own_buildings", 0) > before_buildings:
+                        break
+                    result = env._execute_commands([])
+                if result.get("own_buildings", 0) <= before_buildings:
+                    result["note"] = "Deployment still in progress — call advance(25)."
+            return result
 
         @configurable_tool
         def sell_building(building_id: int) -> dict:
@@ -2113,6 +2160,15 @@ class OpenRAEnvironment(MCPEnvironment):
             replays = sorted(replay_dir.rglob("*.orarep"), key=lambda p: p.stat().st_mtime, reverse=True)
             if not replays:
                 return {"error": "No replay files found"}
+
+            # In multi-session mode each replay filename contains the session id.
+            # Prefer this session's file instead of whichever replay was written last.
+            session_id = getattr(getattr(env, "_bridge", None), "session_id", "")
+            if session_id:
+                matching = [p for p in replays if session_id in p.name]
+                if matching:
+                    replays = matching
+
             return {"path": str(replays[0]), "size_bytes": replays[0].stat().st_size}
 
         @configurable_tool
@@ -2686,14 +2742,63 @@ class OpenRAEnvironment(MCPEnvironment):
         "agun": (1, 1), "pbox": (1, 1), "hbox": (1, 1), "gap": (1, 1),
     }
 
+    @staticmethod
+    def _passability_grid(obs: dict) -> Optional[tuple[bytes, int, int, int]]:
+        """Decode the spatial passability channel for placement filtering."""
+        spatial = obs.get("spatial_map", "")
+        map_info = obs.get("map_info", {})
+        width = int(map_info.get("width", 0) or 0)
+        height = int(map_info.get("height", 0) or 0)
+        channels = int(obs.get("spatial_channels", 0) or 0)
+        if not spatial or width <= 0 or height <= 0 or channels < 4:
+            return None
+        try:
+            raw = base64.b64decode(spatial)
+        except Exception:
+            return None
+        if len(raw) < width * height * channels * 4:
+            return None
+        return raw, width, height, channels
+
+    @staticmethod
+    def _footprint_passable(
+        raw: bytes,
+        width: int,
+        height: int,
+        channels: int,
+        px: int,
+        py: int,
+        bw: int,
+        bh: int,
+    ) -> bool:
+        for x in range(px, px + bw):
+            for y in range(py, py + bh):
+                if x < 0 or y < 0 or x >= width or y >= height:
+                    return False
+                index = (y * width + x) * channels + 3
+                value = struct.unpack_from("f", raw, index * 4)[0]
+                if value <= 0.5:
+                    return False
+        return True
+
     def _find_placement_candidates(self, building_type: str, obs: dict) -> list[dict]:
         """Find valid placement positions for a building near the Construction Yard.
 
-        Searches the full build radius around the CY, avoiding occupied cells.
-        For defense buildings, biases placement toward the enemy direction.
+        Searches the full build radius around the CY, avoiding occupied cells
+        and cells that the serializer marks as impassable. For defense
+        buildings, biases placement toward the enemy direction.
         Returns candidates sorted by score (best first).
         """
         buildings = obs.get("buildings", [])
+        passability = self._passability_grid(obs)
+        # The spatial passability channel describes movement for the first
+        # locomotor, not building legality. It is a useful land-placement
+        # heuristic, but water is impassable to that locomotor and naval
+        # buildings must not be filtered with it. The engine still validates
+        # every requested cell and auto-places if a candidate is rejected.
+        use_passability = (
+            passability is not None and building_type not in self._WATER_BUILDINGS
+        )
 
         # Find Construction Yard
         cy = None
@@ -2767,6 +2872,10 @@ class OpenRAEnvironment(MCPEnvironment):
                         break
 
                 if not overlap:
+                    if use_passability and not self._footprint_passable(
+                        *passability, px, py, bw, bh
+                    ):
+                        continue
                     candidates.append({"cell_x": px, "cell_y": py, "distance": dist})
 
         if is_defense and (enemy_dx or enemy_dy):
@@ -2968,6 +3077,7 @@ class OpenRAEnvironment(MCPEnvironment):
         """Core step logic: send action via unary FastAdvance RPC, receive observation dict."""
         self._state.step_count += 1
 
+        pre_obs = self._last_obs
         cmd_dicts = [cmd.model_dump() for cmd in action.commands]
         proto_action = commands_to_proto(cmd_dicts)
         proto_commands = list(proto_action.commands)
@@ -2975,8 +3085,157 @@ class OpenRAEnvironment(MCPEnvironment):
         proto_obs = self._bridge.fast_advance_unary(1, proto_commands)
         obs_dict = observation_to_dict(proto_obs)
 
+        if self._recorder is not None:
+            try:
+                self._recorder.record(
+                    pre_obs,
+                    obs_dict,
+                    commands=cmd_dicts,
+                    requested_ticks=1,
+                    engine_reward=float(obs_dict.get("reward", 0.0) or 0.0),
+                    command_source="mcp_tool",
+                )
+                if obs_dict.get("done"):
+                    self._recorder.end_episode(
+                        result=obs_dict.get("result", ""),
+                        status="done",
+                    )
+            except Exception:
+                # Recording must never break gameplay.
+                logger.exception("Trajectory recording failed (step)")
+
         self._state.game_tick = obs_dict["tick"]
         return obs_dict
+
+    # ── Collection API (world-model data) ───────────────────────────
+
+    def start_recording(
+        self,
+        episode_id: Optional[str] = None,
+        extra: Optional[dict] = None,
+    ) -> Optional[Path]:
+        """Start trajectory recording after the world has warmed up."""
+        if self._recorder is None:
+            return None
+        ep_id = episode_id or self._state.episode_id
+        session_id = getattr(self._bridge, "session_id", "")
+        metadata = {
+            "player_faction": self._player_faction,
+            "enemy_faction": self._enemy_faction,
+            "seed": self._config.seed,
+            "multi_session": self._multi_session,
+        }
+        if extra:
+            metadata.update(extra)
+        return self._recorder.start_episode(
+            episode_id=ep_id,
+            session_id=session_id,
+            map_name=self._config.map_name,
+            extra=metadata,
+        )
+
+    def end_recording(self, result: str = "", status: str = "finished") -> None:
+        if self._recorder is not None:
+            self._recorder.end_episode(result=result, status=status)
+
+    def warmup_for_collection(self, ticks: int = 2) -> dict:
+        """Advance a paused/reset game into a real observation without recording."""
+        proto_obs = self._bridge.fast_advance_unary(max(1, int(ticks)))
+        obs_dict = observation_to_dict(proto_obs)
+        self._last_obs = obs_dict
+        self._state.game_tick = obs_dict["tick"]
+        # The reset observation is synthetic; use the first real world state as
+        # the reward baseline for the collection episode.
+        self._reward_fn.reset()
+        return obs_dict
+
+    def collection_step(
+        self,
+        commands: Optional[list[CommandModel]] = None,
+        requested_ticks: int = 25,
+        meta: Optional[dict] = None,
+        *,
+        max_tick: Optional[int] = None,
+        last_transition: bool = False,
+    ) -> dict:
+        """One explicit collection step: commands + advance, recorded once.
+
+        This bypasses the MCP tool wrappers so there is exactly one recorder
+        transition per action. It must be called serially per environment.
+        """
+        meta = dict(meta or {})
+        pre_obs = self._last_obs
+        if not pre_obs or not pre_obs.get("spatial_map"):
+            raise RuntimeError(
+                "collection_step requires a ready observation with a spatial tensor; "
+                "call warmup_for_collection() after reset()."
+            )
+
+        commands = list(commands or [])
+        requested = max(1, min(int(requested_ticks), 500))
+        cmd_dicts = [cmd.model_dump() for cmd in commands]
+        proto_action = commands_to_proto(cmd_dicts)
+
+        proto_obs = self._bridge.fast_advance_unary(requested, list(proto_action.commands))
+        obs_dict = observation_to_dict(proto_obs)
+        self._last_obs = obs_dict
+        self._state.game_tick = obs_dict["tick"]
+        self._state.step_count += 1
+
+        shaped_reward = None
+        reward_vector = None
+        try:
+            shaped_reward, reward_vector = self._reward_fn.compute_all(obs_dict)
+        except Exception:
+            logger.debug("Shaped reward computation failed during collection", exc_info=True)
+
+        actual_dt = int(obs_dict["tick"]) - int(pre_obs["tick"])
+        done = bool(obs_dict.get("done", False))
+        # Budget truncation is decided from the observed tick, never from the
+        # requested advance size. A natural terminal state always wins over a
+        # simultaneous budget boundary.
+        truncated = bool(meta.get("truncated", False))
+        if not done:
+            if last_transition:
+                truncated = True
+            if max_tick is not None and int(obs_dict["tick"]) >= int(max_tick):
+                truncated = True
+
+        if self._recorder is not None:
+            self._recorder.record(
+                pre_obs,
+                obs_dict,
+                commands=cmd_dicts,
+                requested_ticks=requested,
+                engine_reward=float(obs_dict.get("reward", 0.0) or 0.0),
+                shaped_reward=shaped_reward,
+                reward_vector=reward_vector,
+                command_source=meta.get("command_source", "scripted_policy"),
+                policy_name=meta.get("policy_name", ""),
+                policy_phase=meta.get("policy_phase", ""),
+                interrupted=bool(obs_dict.get("interrupted", False)),
+                interrupt_reason=obs_dict.get("interrupt_reason", ""),
+                terminated=done,
+                truncated=truncated,
+                end_reason=meta.get("end_reason", ""),
+            )
+            if done:
+                self._recorder.end_episode(
+                    result=obs_dict.get("result", ""),
+                    status="done",
+                )
+
+        return {
+            "obs": obs_dict,
+            "tick": int(obs_dict["tick"]),
+            "actual_dt": actual_dt,
+            "requested_ticks": requested,
+            "done": done,
+            "result": obs_dict.get("result", ""),
+            "truncated": truncated,
+            "interrupted": bool(obs_dict.get("interrupted", False)),
+            "interrupt_reason": obs_dict.get("interrupt_reason", ""),
+        }
 
     def _get_replay_dir(self) -> Path:
         """Get the OpenRA replays directory for current mod.
@@ -3015,9 +3274,22 @@ class OpenRAEnvironment(MCPEnvironment):
         self,
         seed: Optional[int] = None,
         episode_id: Optional[str] = None,
+        defer_recording: bool = False,
         **kwargs: Any,
     ) -> OpenRAObservation:
-        """Reset the environment for a new episode."""
+        """Reset the environment for a new episode.
+
+        ``defer_recording`` is used by the data collector: the game is not
+        ready until the first warm-up advance, so recording starts afterwards
+        via :meth:`start_recording`.
+        """
+        previous_result = (self._last_obs or {}).get("result", "")
+        if self._recorder is not None:
+            try:
+                self._recorder.end_episode(result=previous_result, status="reset")
+            except Exception:
+                logger.exception("Trajectory recording failed to finalize previous episode")
+
         # Clean up previous episode
         if self._multi_session:
             self._bridge.destroy_session()
@@ -3075,6 +3347,7 @@ class OpenRAEnvironment(MCPEnvironment):
             self._config.map_name = map_name
             self._state.map_name = map_name
 
+        session_id = ""
         if self._multi_session:
             # Multi-session mode: create a new session on the shared daemon.
             # No process launch needed — the daemon is already running.
@@ -3142,6 +3415,22 @@ class OpenRAEnvironment(MCPEnvironment):
                 "The .NET session is in a degenerate state."
             )
 
+        if self._recorder is not None and not defer_recording:
+            try:
+                self._recorder.start_episode(
+                    episode_id=ep_id,
+                    session_id=session_id,
+                    map_name=self._config.map_name,
+                    extra={
+                        "player_faction": self._player_faction,
+                        "enemy_faction": self._enemy_faction,
+                        "seed": self._config.seed,
+                        "multi_session": self._multi_session,
+                    },
+                )
+            except Exception:
+                logger.exception("Trajectory recording failed to start episode")
+
         # Build a minimal initial observation WITHOUT starting the streaming
         # session. The game stays paused until _ensure_session_started() is
         # called (from end_planning_phase or the first game action).
@@ -3203,6 +3492,11 @@ class OpenRAEnvironment(MCPEnvironment):
 
     def close(self) -> None:
         """Clean up resources."""
+        if self._recorder is not None:
+            try:
+                self._recorder.close()
+            except Exception:
+                logger.exception("Trajectory recording failed to close")
         if self._multi_session:
             try:
                 self._bridge.destroy_session()

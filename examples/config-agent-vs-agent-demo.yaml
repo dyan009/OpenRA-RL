@@ -1,0 +1,44 @@
+# Guided demo profile: strategy hints + automatic attack nudge.
+# Not suitable as a pure-LLM capability benchmark.
+match:
+  map_name: singles.oramap
+  bots: "Multi0:rl-agent,Multi1:rl-agent"
+  seed: 42
+  ticks_per_second: 25
+  observation_interval: 5
+  max_ticks: 6000
+  fair_observation: true
+  reveal_spawns: false
+  max_wall_time_s: 240
+  output_dir: ~/.openra-rl/matches
+
+players:
+  - player_id: Multi0
+    kind: llm
+    name: Qwen-A
+    llm:
+      base_url: http://127.0.0.1:8000/v1/chat/completions
+      model: qwen3.6-35b-a3b
+      temperature: 0.6
+      top_p: 0.9
+      max_tokens: 900
+      timeout_s: 90
+      profile: demo
+      attack_nudge: true
+      attack_nudge_min_units: 6
+      enable_thinking: false
+
+  - player_id: Multi1
+    kind: llm
+    name: Qwen-B
+    llm:
+      base_url: http://127.0.0.1:8000/v1/chat/completions
+      model: qwen3.6-35b-a3b
+      temperature: 0.6
+      top_p: 0.9
+      max_tokens: 900
+      timeout_s: 90
+      profile: demo
+      attack_nudge: true
+      attack_nudge_min_units: 6
+      enable_thinking: false

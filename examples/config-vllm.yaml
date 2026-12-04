@@ -1,0 +1,30 @@
+# OpenRA-RL config for a local vLLM server (Qwen3.5-4B)
+# Usage: python examples/llm_agent.py --config examples/config-vllm.yaml
+#
+# Assumes:
+#   - vLLM OpenAI-compatible API: http://localhost:8000/v1
+#   - OpenRA-RL game server:      http://localhost:8010 (local compiled OpenRA)
+#
+# Start the game server first:
+#   ./scripts/run_local_server.sh
+# This launches OpenRA directly from ./OpenRA (no Docker).
+
+llm:
+  base_url: "http://localhost:8000/v1/chat/completions"
+  model: "qwen3.5-4b"
+  api_key: ""                         # No key needed for local vLLM
+  max_tokens: 4096                    # Reasoning + tool call need headroom
+  temperature: 0.6
+  top_p: 0.95
+  request_timeout_s: 300.0            # Local model: allow slow first tokens
+  compression_strategy: "sliding_window"
+  keep_last_messages: 40
+  extra_headers: {}                   # Don't send OpenRouter headers
+
+agent:
+  server_url: "http://localhost:8010"
+  max_turns: 200                      # Max LLM turns (not game ticks)
+  max_time_s: 3600                    # 1 hour wall clock
+  verbose: true
+  bench_upload: false                 # Don't upload local test games
+  memory_enabled: true                # Learn from previous episodes

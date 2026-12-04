@@ -22,6 +22,21 @@ service RLBridge {
   // Session management (multi-session mode)
   rpc CreateSession(CreateSessionRequest) returns (CreateSessionResponse);
   rpc DestroySession(DestroySessionRequest) returns (DestroySessionResponse);
+
+  // ── Real-time multi-agent match (M6) ─────────────────────────────────
+  // The match owns a single server-side clock. Agents submit actions
+  // asynchronously and wait for the next published observation.
+  rpc SubmitMatchActions(SubmitMatchActionsRequest) returns (SubmitMatchActionsResponse);
+  rpc GetMatchObservation(MatchObservationRequest) returns (MatchObservationResponse);
+  rpc GetMatchState(MatchStateRequest) returns (MatchStateResponse);
+  rpc GetMatchReceipts(GetMatchReceiptsRequest) returns (GetMatchReceiptsResponse);
+  rpc AbortMatch(AbortMatchRequest) returns (AbortMatchResponse);
+
+  // ── Synchronous two-agent baseline ───────────────────────────────────
+  // Both players submit their decision for the current tick, then one
+  // AdvanceMatch call applies both batches and advances a shared budget.
+  rpc AdvanceMatch(AdvanceMatchRequest) returns (AdvanceMatchResponse);
+  rpc GetStateCheckpoint(StateCheckpointRequest) returns (StateCheckpointResponse);
 }
 
 // ─── Observations (Game → Agent) ────────────────────────────────────────────
@@ -63,6 +78,11 @@ message GameObservation {
   bool interrupted = 18;           // true if advance ended early due to interrupt
   string interrupt_reason = 19;    // signal name (e.g. "enemy_spotted")
   int32 actual_ticks_advanced = 20; // ticks actually advanced (may be < requested)
+
+  // Explicit availability contract. A fallback terminal observation that
+  // could not be serialized must never look like a real zero-unit snapshot.
+  bool unavailable = 21;
+  string unavailable_reason = 22;
 }
 
 message RlEconomy {
@@ -191,6 +211,7 @@ enum ActionType {
   SURRENDER = 20;       // Surrender / resign — ends the game as a loss
   FAST_ADVANCE = 21;
   PATROL = 22;          // Patrol between current position and target
+  DISGUISE = 23;        // Disguise as target actor (target_actor_id)
 }
 
 // ─── State Query ─────────────────────────────────────────────────────────────
@@ -229,10 +250,42 @@ message CreateSessionRequest {
   string map_name = 1;    // Map filename or UID
   string bots = 2;        // Bot config: "Multi1:rl-agent,Multi0:beginner"
   int32 seed = 3;         // Random seed (0 = random)
+  MatchConfig match = 4;  // Present = create a real-time multi-agent match
+}
+
+message MatchConfig {
+  bool real_time = 1;             // Run a server-side clock independent of agent RPCs
+  int32 ticks_per_second = 2;     // Clock rate (default 25)
+  int32 observation_interval = 3; // Publish observations every N ticks (default 5)
+  int32 max_ticks = 4;            // Truncate after N ticks (0 = unlimited)
+  bool fair_observation = 5;      // Strip hidden-state fields from enemy observations
+  repeated string player_ids = 6; // Player internal names; empty = all external players
+  bool reveal_spawns = 7;         // Expose actual opponent home cells (off for fair evaluation)
 }
 
 message CreateSessionResponse {
   string session_id = 1;
+  repeated MatchPlayerInfo players = 2;
+  int32 seed = 3;
+  string map_name = 4;
+  string engine_version = 5;          // Loaded engine/mod version
+  string engine_assembly_sha256 = 6;  // SHA-256 captured from the assembly path at launch
+  string engine_mvid = 7;             // Loaded module identity
+  string engine_assembly_path = 8;
+  bool engine_assembly_stable = 9;     // Path hash still matches the launch hash
+  string engine_assembly_sha256_current = 10;
+  string map_sha256 = 11;              // Resolved map content/source hash
+  string map_source = 12;
+}
+
+message MatchPlayerInfo {
+  string player_id = 1;   // Player.InternalName, e.g. "Multi0"
+  string slot = 2;        // Lobby slot name
+  string faction = 3;     // Faction internal name
+  int32 team = 4;
+  int32 spawn_point = 5;
+  int32 spawn_x = 6;      // Player.HomeLocation (public starting position)
+  int32 spawn_y = 7;
 }
 
 message DestroySessionRequest {
@@ -240,3 +293,134 @@ message DestroySessionRequest {
 }
 
 message DestroySessionResponse {}
+
+// ─── Real-time Match Actions / Observations ─────────────────────────────────
+
+message SubmitMatchActionsRequest {
+  string session_id = 1;
+  string player_id = 2;
+  string request_id = 3;    // Idempotency key; retries must reuse it
+  int32 expected_tick = 4;  // Observation tick the decision was based on (0 = unknown)
+  repeated Command commands = 5;
+}
+
+message CommandResult {
+  int32 index = 1;
+  bool accepted = 2;
+  string reason = 3; // Generic reason; must not reveal hidden actors
+}
+
+message SubmitMatchActionsResponse {
+  bool accepted = 1;       // Batch accepted and queued (not yet executed)
+  string reason = 2;
+  int32 tick = 3;          // World tick when the request was processed
+  int32 submitted_tick = 4;
+  repeated CommandResult results = 5;
+}
+
+message MatchObservationRequest {
+  string session_id = 1;
+  string player_id = 2;
+  int32 known_tick = 3;    // Return only when a strictly newer observation exists
+  int32 timeout_ms = 4;    // Long-poll timeout (0 = server default)
+}
+
+message MatchObservationResponse {
+  string session_id = 1;
+  string player_id = 2;
+  int32 tick = 3;
+  GameObservation observation = 4;
+  bool done = 5;
+  string winner = 6;
+  string result = 7;       // This player's perspective: win/lose/draw/""
+  string end_reason = 8;
+  bool truncated = 9;
+  repeated MatchPlayerInfo players = 10;
+  bool technical_failure = 11; // Technical exit: not a competitive result
+  string failure_reason = 12;
+  bool observation_unavailable = 13;
+  string observation_error = 14;
+}
+
+message MatchStateRequest {
+  string session_id = 1;
+}
+
+message MatchStateResponse {
+  string session_id = 1;
+  int32 tick = 2;
+  bool done = 3;
+  string winner = 4;
+  string end_reason = 5;
+  bool truncated = 6;
+  repeated MatchPlayerInfo players = 7;
+  int32 max_ticks = 8;
+  bool real_time = 9;
+  bool technical_failure = 10;
+  string failure_reason = 11;
+  int32 seed = 12;             // Resolved seed (non-zero even when request used 0)
+  string map_sha256 = 13;
+  string map_source = 14;
+}
+
+message ActionReceipt {
+  string request_id = 1;
+  int64 sequence = 2;        // Monotonic per match
+  int32 queued_tick = 3;
+  int32 applied_tick = 4;
+  string status = 5;         // applied / applied_with_rejections / error
+  repeated CommandResult results = 6; // Original command indexes
+}
+
+message GetMatchReceiptsRequest {
+  string session_id = 1;
+  string player_id = 2;
+  int64 after_sequence = 3;
+}
+
+message GetMatchReceiptsResponse {
+  repeated ActionReceipt receipts = 1;
+  int64 next_sequence = 2;
+}
+
+message AbortMatchRequest {
+  string session_id = 1;
+  string reason = 2;         // e.g. wall_timeout
+}
+
+message AbortMatchResponse {
+  bool accepted = 1;   // The abort request was accepted
+  bool stopped = 2;    // All in-flight work drained and resources are safe to dispose
+  bool requested = 3;  // An abort was already pending when this request arrived
+}
+
+message AdvanceMatchRequest {
+  string session_id = 1;
+  string request_id = 2;      // Idempotency key for this synchronous step
+  int32 ticks = 3;            // Shared tick budget (default observation interval)
+  int32 expected_tick = 4;    // Tick the decisions are based on
+}
+
+message StateCheckpointRequest {
+  string session_id = 1;
+}
+
+message StateCheckpointResponse {
+  int32 tick = 1;
+  string sha256 = 2;
+  string canonical_version = 3;
+  string error = 4;
+}
+
+message AdvanceMatchResponse {
+  bool accepted = 1;
+  string reason = 2;          // barrier_not_ready, stale_tick, match_done, ...
+  int32 tick = 3;
+  bool done = 4;
+  string winner = 5;
+  string end_reason = 6;
+  bool truncated = 7;
+  bool technical_failure = 8;
+  string failure_reason = 9;
+  repeated MatchObservationResponse observations = 10;
+}

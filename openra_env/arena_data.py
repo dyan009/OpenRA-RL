@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -81,7 +82,9 @@ def sanitize_config_snapshot(config: Any) -> dict[str, Any]:
 
 
 def new_run_id(prefix: str = "run") -> str:
-    return f"{prefix}_{_timestamp_slug()}"
+    # Random suffix keeps parallel agents (same second) from overwriting
+    # each other's run artifacts.
+    return f"{prefix}_{_timestamp_slug()}_{uuid.uuid4().hex[:6]}"
 
 
 def save_run_artifact(artifact: dict[str, Any]) -> dict[str, Any]:

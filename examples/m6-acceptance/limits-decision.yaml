@@ -1,0 +1,22 @@
+match:
+  map_name: singles.oramap
+  bots: Multi0:rl-agent,Multi1:rl-agent
+  seed: 72
+  real_time: false
+  observation_interval: 5
+  advance_ticks: 1
+  max_ticks: 10000
+  max_wall_time_s: 60
+  max_decisions: 5
+  fair_observation: true
+  reveal_spawns: true
+  output_dir: ~/.openra-rl/matches
+players:
+  - player_id: Multi0
+    kind: script
+    name: DecisionA
+    script: {attack: false, build_army: false}
+  - player_id: Multi1
+    kind: script
+    name: DecisionB
+    script: {attack: false, build_army: false}

@@ -7,6 +7,7 @@ that implements the OpenAI Chat Completions API with tool calling.
 import asyncio
 import json
 import logging
+import re
 import time
 
 from collections import defaultdict
@@ -438,6 +439,155 @@ def mcp_tools_to_openai(tools: list) -> list[dict]:
     return result
 
 
+def _coerce_tool_arg(value: str):
+    """Best-effort scalar parsing for ``key=value`` tool-call arguments."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    low = v.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low in ("none", "null"):
+        return None
+    try:
+        return int(v)
+    except ValueError:
+        pass
+    try:
+        return float(v)
+    except ValueError:
+        return v
+
+
+def _parse_equals_args(text: str) -> dict:
+    args: dict = {}
+    for part in (text or "").split(","):
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key = key.strip()
+        if key:
+            args[key] = _coerce_tool_arg(value)
+    return args
+
+
+def _parse_tool_call(tool_call: dict) -> tuple[str, dict]:
+    """Extract tool name and arguments, tolerating malformed model output.
+
+    Some smaller models emit ``advance(ticks=250)`` as the function *name*
+    with empty arguments instead of ``advance`` + ``{"ticks": 250}``.
+    """
+    fn = tool_call.get("function", {}) if isinstance(tool_call, dict) else {}
+    name = (fn.get("name") or "").strip()
+    raw_args = fn.get("arguments", "{}")
+
+    args: dict = {}
+    if isinstance(raw_args, dict):
+        args = dict(raw_args)
+    else:
+        try:
+            parsed = json.loads(raw_args or "{}")
+            if isinstance(parsed, dict):
+                args = parsed
+        except (json.JSONDecodeError, TypeError):
+            args = _parse_equals_args(raw_args if isinstance(raw_args, str) else "")
+
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", name, re.DOTALL)
+    if match:
+        name = match.group(1)
+        inner = match.group(2).strip()
+        if inner and not args:
+            try:
+                parsed = json.loads(inner)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except (json.JSONDecodeError, TypeError):
+                args = _parse_equals_args(inner)
+
+    if not args and isinstance(raw_args, str) and "=" in raw_args:
+        args = _parse_equals_args(raw_args)
+
+    return name, args
+
+
+def _count_combat_units(state: dict) -> int:
+    """Count our combat-capable units (exclude harvesters and MCVs)."""
+    units = state.get("units_summary") or state.get("units") or []
+    count = 0
+    for unit in units:
+        utype = unit.get("type", "")
+        if utype in ("harv", "mcv"):
+            continue
+        if "can_attack" in unit:
+            if unit.get("can_attack"):
+                count += 1
+        else:
+            count += 1
+    return count
+
+
+def _pick_enemy_building(state: dict, priority: list[str]) -> dict | None:
+    """Pick the highest-priority visible enemy building."""
+    buildings = state.get("enemy_buildings_summary") or state.get("visible_enemy_buildings") or []
+    if not buildings:
+        return None
+
+    def sort_key(building: dict):
+        btype = building.get("type", "")
+        rank = priority.index(btype) if btype in priority else len(priority)
+        return (rank, building.get("id", building.get("actor_id", 0)))
+
+    return min(buildings, key=sort_key)
+
+
+async def _execute_forced_attack(
+    env,
+    forced_cfg,
+    state: dict,
+    enemy_position: dict | None,
+) -> tuple[str, dict] | None:
+    """Issue a harness-controlled attack order if the army is large enough."""
+    if forced_cfg is None or not getattr(forced_cfg, "enabled", False):
+        return None
+
+    if _count_combat_units(state) < getattr(forced_cfg, "min_combat_units", 10):
+        return None
+
+    priority = list(getattr(forced_cfg, "building_priority", []) or [])
+    building = _pick_enemy_building(state, priority)
+    if building is not None:
+        building_id = building.get("id", building.get("actor_id"))
+        if building_id is None:
+            return None
+        result = await env.call_tool(
+            "attack_target",
+            unit_ids="all_combat",
+            target_actor_id=int(building_id),
+        )
+        desc = (
+            f"attack_target {building.get('type', '?')}#{building_id} "
+            f"at ({building.get('cell_x', '?')},{building.get('cell_y', '?')})"
+        )
+        return desc, result
+
+    if enemy_position and enemy_position.get("x") is not None and enemy_position.get("y") is not None:
+        result = await env.call_tool(
+            "attack_move",
+            unit_ids="all_combat",
+            target_x=int(enemy_position["x"]),
+            target_y=int(enemy_position["y"]),
+        )
+        desc = (
+            f"attack_move all_combat -> estimated enemy base "
+            f"({enemy_position['x']},{enemy_position['y']})"
+        )
+        return desc, result
+
+    return None
+
+
 def _trace_message(trace: list[dict[str, Any]], *, phase: str, turn: int, message: dict[str, Any]) -> None:
     """Record a JSON-safe message trace entry independent of history compression."""
     entry: dict[str, Any] = {
@@ -774,8 +924,35 @@ async def run_agent(config, verbose: bool = False):
         _trace_message(trace_messages, phase="setup", turn=0, message=messages[0])
 
         # ─── Pre-Game Planning Phase ──────────────────────────────────
+        # The local multi-session reset can return tick 0 before the world has
+        # spawned its starting units. Planning would then see a default 128x128
+        # map with base/enemy both at (64,64), producing a useless strategy and
+        # a wrong forced-attack target. Advance one tick until the real state
+        # (units/map) is available before starting planning.
+        initial_state = await env.call_tool("get_game_state")
+        for _ in range(10):
+            if not isinstance(initial_state, dict):
+                break
+            has_units = bool(initial_state.get("units_summary") or initial_state.get("units"))
+            if has_units or initial_state.get("tick", 0) > 0:
+                break
+            try:
+                await env.call_tool("advance", ticks=1)
+            except Exception:
+                break
+            await asyncio.sleep(0.1)
+            initial_state = await env.call_tool("get_game_state")
+
         planning_strategy = ""
-        planning_status = await env.call_tool("get_planning_status")
+        enemy_estimated_position: dict = {}
+        try:
+            planning_status = await env.call_tool("get_planning_status")
+        except RuntimeError as e:
+            # Older server builds (e.g. 0.4.0) do not register planning
+            # tools when planning is disabled.
+            if "Unknown tool" not in str(e):
+                raise
+            planning_status = {"planning_enabled": False}
 
         if planning_status.get("planning_enabled", True) is not False:
             print("Starting pre-game planning phase...")
@@ -785,6 +962,7 @@ async def run_agent(config, verbose: bool = False):
                 max_planning_turns = planning_data.get("max_turns", 10)
                 opponent_summary = planning_data.get("opponent_summary", "")
                 match_map_name = planning_data.get("map", {}).get("map_name", "")
+                enemy_estimated_position = planning_data.get("enemy_estimated_position") or {}
 
                 prompts = config.prompts
                 planning_prompt = prompts.planning_prompt.format(
@@ -849,11 +1027,7 @@ async def run_agent(config, verbose: bool = False):
                         continue
 
                     for tc in tool_calls:
-                        fn_name = tc["function"]["name"]
-                        try:
-                            fn_args = json.loads(tc["function"].get("arguments", "{}"))
-                        except (json.JSONDecodeError, TypeError):
-                            fn_args = {}
+                        fn_name, fn_args = _parse_tool_call(tc)
 
                         if verbose:
                             args_str = json.dumps(fn_args)
@@ -929,6 +1103,8 @@ async def run_agent(config, verbose: bool = False):
 
         state = await env.call_tool("get_game_state")
         match_map_name = match_map_name or state.get("map", {}).get("map_name", "")
+        if not enemy_estimated_position:
+            enemy_estimated_position = state.get("enemy_estimated_position") or {}
         briefing = compose_pregame_briefing(state)
 
         strategy_section = ""
@@ -965,6 +1141,7 @@ async def run_agent(config, verbose: bool = False):
 
         total_tool_calls = 0
         total_api_calls = 0
+        last_forced_attack_turn = 0
         start_time = time.time()
         game_done = False
         encountered_agent_error = False
@@ -1125,7 +1302,7 @@ async def run_agent(config, verbose: bool = False):
             if not tool_calls:
                 # No tool calls — prompt to act
                 if verbose:
-                    content = assistant_msg.get("content", "(no content)")
+                    content = assistant_msg.get("content") or "(no content)"
                     print(f"  [LLM] No tool calls. Response: {content[:100]}")
                 _append_traced_message(
                     messages,
@@ -1141,11 +1318,7 @@ async def run_agent(config, verbose: bool = False):
 
             # Execute each tool call
             for tc in tool_calls:
-                fn_name = tc["function"]["name"]
-                try:
-                    fn_args = json.loads(tc["function"].get("arguments", "{}"))
-                except (json.JSONDecodeError, TypeError):
-                    fn_args = {}
+                fn_name, fn_args = _parse_tool_call(tc)
 
                 total_tool_calls += 1
 
@@ -1210,6 +1383,50 @@ async def run_agent(config, verbose: bool = False):
                     if len(result_preview) > 500:
                         result_preview = result_preview[:500] + "..."
                     print(f"  [Result] {result_preview}")
+
+            # ── Harness-level forced attack ──────────────────────────
+            forced_cfg = getattr(config, "forced_attack", None)
+            if forced_cfg and getattr(forced_cfg, "enabled", False) and not game_done:
+                interval = max(1, int(getattr(forced_cfg, "interval_turns", 10)))
+                if turn - last_forced_attack_turn >= interval:
+                    last_forced_attack_turn = turn
+                    try:
+                        state_now = await env.call_tool("get_game_state")
+                        forced = await _execute_forced_attack(
+                            env, forced_cfg, state_now, enemy_estimated_position
+                        )
+                        if forced:
+                            desc, forced_result = forced
+                            if verbose:
+                                print(f"\n  [Harness] Forced attack: {desc}")
+                            result_text = (
+                                json.dumps(forced_result)
+                                if not isinstance(forced_result, str)
+                                else forced_result
+                            )
+                            _append_traced_message(
+                                messages,
+                                trace_messages,
+                                phase="gameplay",
+                                turn=turn,
+                                message={
+                                    "role": "user",
+                                    "content": (
+                                        f"[HARNESS FORCED ATTACK] {desc}. "
+                                        "Do not override this attack; keep advancing and reinforcing it.\n"
+                                        f"Result: {result_text[:600]}"
+                                    ),
+                                },
+                            )
+                            if isinstance(forced_result, dict) and forced_result.get("done"):
+                                game_done = True
+                                print(
+                                    f"\n  GAME OVER: {forced_result.get('result', '?').upper()} "
+                                    f"at tick {forced_result.get('tick', '?')}"
+                                )
+                    except Exception as e:
+                        if verbose:
+                            print(f"  [Harness] Forced attack failed: {e}")
 
             # Status update
             if total_api_calls % 5 == 0 or game_done:

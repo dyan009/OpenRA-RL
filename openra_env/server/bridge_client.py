@@ -360,6 +360,7 @@ def commands_to_proto(commands: list[dict]) -> rl_bridge_pb2.AgentAction:
         "set_primary": rl_bridge_pb2.SET_PRIMARY,
         "surrender": rl_bridge_pb2.SURRENDER,
         "patrol": rl_bridge_pb2.PATROL,
+        "disguise": rl_bridge_pb2.DISGUISE,
         "fast_advance": rl_bridge_pb2.FAST_ADVANCE,
     }
 

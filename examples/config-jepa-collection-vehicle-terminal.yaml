@@ -1,0 +1,60 @@
+# Terminal-focused vehicle collection (next batch)
+# =================================================
+# The vehicle-v2 formal batch passed vehicle/war-factory/spawn coverage but
+# ended at 28/100 natural terminals because half the tasks used the passive
+# `beginner` opponent. Opposite-corner beginner games often hit the tick limit.
+# This config keeps two opponents while weighting `rush` at 80%.
+#
+# Do not lower the coverage threshold to make v2 pass. This config produced the
+# formal `jepa-vehicle-v3` batch: 100 episodes, 50 natural terminals, and a
+# passing `vehicle-v2` gate. The acceptance threshold remains 30/100 terminals.
+# A 20-episode pilot at seed 20261207 reached 10/20 terminals. The formal batch
+# uses a fresh seed (20261211) so those inspected pilot games are not reused as
+# the final holdout.
+
+collection:
+  output_dir: "~/.openra-rl/datasets/jepa-vehicle-v3"
+  base_config: "config.yaml"
+  grpc_port: 9999
+
+  maps:
+    - "singles.oramap"
+    - "ore-gardens.oramap"
+    - "sudden-death.oramap"
+  opponents:
+    - "beginner"
+    - "rush"
+  opponent_weights:
+    beginner: 0.20
+    rush: 0.80
+
+  policies:
+    vehicle_push: 0.35
+    balanced: 0.20
+    defensive: 0.15
+    exploration: 0.15
+    infantry_rush: 0.15
+
+  workers: 3
+  target_transitions: 100000
+  min_episodes: 100
+  max_episodes: 100
+
+  max_ticks_per_episode: 40000
+  max_transitions_per_episode: 1600
+  estimated_transitions_per_episode: 1000
+  shard_size: 256
+  seed: 20261211
+  retry_limit: 2
+
+  normal_ticks: 25
+  combat_ticks: 5
+  movement_ticks: 50
+  idle_ticks: 100
+  attack_cooldown: 60
+  maneuver_cooldown: 300
+
+  make_splits: true
+  validate_after: true
+  coverage_profile: "vehicle-v2"
+  min_free_gb: 5.0

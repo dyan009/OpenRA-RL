@@ -14,7 +14,10 @@ import json
 import logging
 from typing import Annotated, Any, Optional
 
-from mcp.server.fastmcp import FastMCP
+try:  # MCP 1.x
+    from mcp.server.fastmcp import FastMCP
+except ImportError:  # MCP 2.x renamed FastMCP to MCPServer
+    from mcp.server.mcpserver import MCPServer as FastMCP
 from pydantic import Field
 
 logger = logging.getLogger("openra-rl-mcp")

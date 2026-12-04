@@ -1,0 +1,30 @@
+# Real-time LLM vs scripted opponent (useful as a deterministic smoke test).
+match:
+  map_name: singles.oramap
+  bots: "Multi0:rl-agent,Multi1:rl-agent"
+  seed: 42
+  ticks_per_second: 25
+  observation_interval: 5
+  max_ticks: 4000
+  fair_observation: true
+  reveal_spawns: false
+  max_wall_time_s: 180
+  output_dir: ~/.openra-rl/matches
+
+players:
+  - player_id: Multi0
+    kind: llm
+    name: Qwen-A
+    llm:
+      base_url: http://127.0.0.1:8000/v1/chat/completions
+      model: qwen3.6-35b-a3b
+      temperature: 0.4
+      top_p: 0.9
+      max_tokens: 900
+      timeout_s: 90
+      profile: pure
+      enable_thinking: false
+
+  - player_id: Multi1
+    kind: script
+    name: Script-B

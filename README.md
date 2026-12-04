@@ -113,6 +113,59 @@ The game runs at ~25 ticks/sec independent of agent speed. Observations use a Dr
 
 </details>
 
+## Agent-vs-Agent (M6)
+
+The local build also supports two externally controlled players in one shared
+World. Real-time mode keeps a server-side match clock ticking while either LLM
+is thinking; synchronous mode uses the `AdvanceMatch` barrier with a shared
+tick budget. See
+[`docs/agent-vs-agent-m6.md`](docs/agent-vs-agent-m6.md) for profiles, fair-observation rules,
+execution receipts, result semantics and limitations. See
+[`docs/agent-vs-agent-m6-acceptance.md`](docs/agent-vs-agent-m6-acceptance.md)
+for the executed acceptance evidence.
+
+```bash
+# Local OpenRA (no Docker) + local Qwen on :8000, conda env "openra".
+# The default config is the pure profile: no strategy injection or auto-attack.
+./scripts/run_agent_vs_agent.sh --config examples/config-agent-vs-agent.yaml
+
+# Guided demo profile (recommended_next + attack_nudge).
+./scripts/run_agent_vs_agent.sh --config examples/config-agent-vs-agent-demo.yaml
+
+# Deterministic script-vs-script referee/replay test.
+./scripts/run_agent_vs_agent.sh \
+  --config examples/config-agent-vs-agent-script-vs-script.yaml --ticks 3000
+
+# Synchronous AdvanceMatch baseline.
+./scripts/run_agent_vs_agent.sh \
+  --config examples/config-agent-vs-agent-sync.yaml --ticks 500
+```
+
+Engine-only checks (no LLM required; daemon must be running):
+
+```bash
+conda run -n openra python scripts/smoke_match_m6.py
+conda run -n openra python scripts/smoke_match_surrender.py
+conda run -n openra python scripts/smoke_match_fairness.py
+conda run -n openra python scripts/smoke_match_lifecycle.py
+conda run -n openra python scripts/smoke_match_sync.py
+conda run -n openra python scripts/smoke_match_cloak.py
+conda run -n openra python scripts/smoke_match_disguise.py
+conda run -n openra python scripts/smoke_match_ingress.py
+conda run -n openra python scripts/smoke_match_draw.py
+conda run -n openra python scripts/smoke_match_init_faults.py
+```
+
+Native replay playback (headless, exits at `FinalGameTick`):
+
+```bash
+python scripts/play_replay.py ~/.openra-rl/matches/<run>/game.orarep \
+  --expected-ticks 500 --checkpoints ~/.openra-rl/matches/<run>/checkpoints.jsonl
+
+# Structural + playback + exact-tick state-equivalence sidecar.
+python scripts/verify_replay.py ~/.openra-rl/matches/<run>
+```
+
 ## Example Agents
 
 ### Scripted Bot
@@ -209,6 +262,7 @@ alerts:
 | `examples/config-openrouter.yaml` | Cloud LLM via OpenRouter (Claude, GPT, etc.) |
 | `examples/config-ollama.yaml` | Local LLM via Ollama |
 | `examples/config-lmstudio.yaml` | Local LLM via LM Studio |
+| `examples/config-vllm.yaml` | Local vLLM server (OpenAI-compatible) |
 | `examples/config-minimal.yaml` | Reduced tool set for limited-context models |
 
 ### Environment variables
@@ -222,6 +276,8 @@ alerts:
 | `BOT_TYPE` | `opponent.bot_type` | AI difficulty: easy, normal, hard |
 | `OPENRA_PATH` | `game.openra_path` | Path to OpenRA installation |
 | `RECORD_REPLAYS` | `game.record_replays` | Save replay files (true/false) |
+| `RECORD_TRAJECTORIES` | `recording.enabled` | Save JEPA/world-model transitions (true/false) |
+| `TRAJECTORY_DIR` | `recording.output_dir` | Destination for recorded episodes |
 | `PLANNING_ENABLED` | `planning.enabled` | Enable planning phase (true/false) |
 
 ## Using Local Models
@@ -253,6 +309,131 @@ openra-rl play --provider ollama --model qwen3-32k
 ```bash
 openra-rl play --provider lmstudio --model <model-name>
 ```
+
+### vLLM
+
+For a local vLLM server exposing the OpenAI-compatible API and a natively built OpenRA:
+
+```bash
+# Terminal 1: start vLLM with tool calling enabled (flags depend on the model)
+vllm serve /path/to/Qwen3.5-4B --served-model-name qwen3.5-4b --port 8000
+
+# Terminal 2: start the local game server (no Docker)
+conda activate openra
+./scripts/run_local_server.sh
+
+# Terminal 3: run the agent
+python examples/llm_agent.py --config examples/config-vllm.yaml
+```
+
+`examples/config-vllm.yaml` uses `http://localhost:8000/v1/chat/completions` for the model and `http://localhost:8010` for the game server. The server script launches OpenRA directly from `./OpenRA` with `Game.Platform=Null`; port 8010 is used because 8000 is commonly occupied by the model server. Edit `agent.server_url` or pass `--url` if your game server uses a different port.
+
+To run multiple games in parallel against the same local server:
+
+```bash
+# N agents, max turns, max seconds per agent
+./scripts/run_parallel_games.sh 8 500 5400
+```
+
+Each agent gets an independent WebSocket session/game. Per-agent logs are written to `/tmp/opencode/openra-parallel-*`; run artifacts and replays are saved under `~/.openra-rl/` and `~/.config/openra/Replays/`. In multi-session mode each game records its own `.orarep` file (the filename contains the session id), and `get_replay_path` returns the file for that session.
+
+### World-model / JEPA training data
+
+The server can record action-conditioned transitions `(observation, commands, next observation)` for world-model training:
+
+```bash
+RECORD_TRAJECTORIES=true ./scripts/run_local_server.sh 8010
+```
+
+For volume, use the scripted parallel collector instead of an LLM:
+
+```bash
+python scripts/collect_jepa.py \
+  --config examples/config-jepa-collection.yaml \
+  --output ~/.openra-rl/datasets/jepa-openra \
+  --workers 4 --target-transitions 10000 --min-episodes 20
+```
+
+Then validate and train a small latent JEPA:
+
+```bash
+python scripts/validate_jepa_dataset.py --data ~/.openra-rl/datasets/jepa-targeted-v1
+python scripts/train_jepa.py --data ~/.openra-rl/datasets/jepa-targeted-v1 --epochs 8 \
+  --target-mode online --aux-weight 1.0 --require-commands \
+  --action-context-mode initial --open-loop-prob 0.25 --normalization-seed 0
+```
+
+For the vehicle dataset, validation automatically applies the coverage profile
+recorded in `dataset_meta.json`; integrity checks alone are not enough:
+
+```bash
+python scripts/validate_jepa_dataset.py \
+  --data ~/.openra-rl/datasets/jepa-vehicle-v3
+```
+
+The current `jepa-vehicle-v3` batch passes the gate; the older
+`jepa-vehicle-v2` batch is preserved as a failed diagnostic (28% terminals).
+
+The trainer refuses a missing, stale, overridden, or failed validation report;
+`--allow-data-errors` is diagnostics-only. A declared coverage gate cannot be
+cleared by re-running validation with `--coverage-profile none` unless
+`--allow-coverage-override` is passed, and that report is not training-ready.
+Missing or malformed `dataset_meta.json` blocks validation, and the report
+fingerprint covers every episode file, so changed shards or newly added episodes
+make an old report stale. `--overwrite` validates before moving the previous
+`metrics.jsonl` aside; it no longer deletes it before a rejected start.
+
+For action-conditioning experiments, train an identical zero-action control and compare held-out splits:
+
+```bash
+COMMON="--data DATA --epochs 8 --target-mode online --aux-weight 1.0 \
+  --require-commands --action-context-mode initial --open-loop-prob 0.25 \
+  --normalization-seed 0"
+python scripts/train_jepa.py $COMMON --output runs/action
+python scripts/train_jepa.py $COMMON --output runs/noaction --zero-actions
+python scripts/eval_jepa_ab.py --action-run runs/action --noaction-run runs/noaction \
+  --data DATA --require-commands --per-episode
+python scripts/eval_jepa_baseline.py --data DATA --run runs/action \
+  --splits train,val,test --seq-len 4 --image-size 96 --require-commands
+python scripts/eval_jepa_mlp.py --data DATA --run runs/action \
+  --splits train,val,test --seq-len 4 --image-size 96 --require-commands
+python scripts/compare_jepa_baselines.py --jepa-eval runs/eval-s7.json \
+  runs/eval-s17.json runs/eval-s27.json --ridge runs/ridge.json \
+  --mlp runs/mlp-s0.json runs/mlp-s1.json runs/mlp-s2.json
+```
+
+The evaluator reports teacher-forced one-step structured prediction separately
+from open-loop rollout, and reports independent no-action and same-model zero
+controls separately. Only open-loop is a multi-step planning claim; use
+`--action-context-mode initial` or `none` for it. It rejects checkpoint pairs
+with different normalization or split manifests and compares open-loop against
+initial-state persistence. Ridge/MLP reports carry the complete episode-content
+fingerprint, the exact episode/phase-stratified training-window digest, and
+baseline/evaluator source plus environment snapshots. `compare_jepa_baselines.py`
+averages multiple MLP seeds and refuses mixed-protocol or mixed-training-view
+tables. Source and environment snapshots are provenance records, not immutable
+execution guarantees.
+
+On the 100-episode v3 batch, the frozen-source three-seed result is a positive
+open-loop A/B gain of about +6.2% on both val and test, and a smaller direct gain
+(+2.0% val / +2.5% test). The gain is flat across horizons, and matched ridge/MLP
+baselines gain more at h2–h4. A development-only three-seed budget test found that
+10,000 steps lowers absolute val error at every horizon for both action and
+no-action models and raises the h2–h4 A/B gain. The h1 A/B ratio declines while
+both absolute errors improve. A seed-7 no-latent ablation at the same 10,000
+steps did not improve structured prediction (h4 open-loop A/B gain -1.60 pp),
+so the latent-input bottleneck hypothesis is not supported. This is validation
+evidence, not a final holdout result or a planning-ready model.
+
+See [docs/jepa.md](docs/jepa.md) for the on-disk format, v3 collection, policies,
+splits, and the current A/B results. The completion audit is in
+[docs/jepa-v3-audit.md](docs/jepa-v3-audit.md), the predeclared training-budget
+diagnosis in [docs/jepa-budget-experiment-v1.md](docs/jepa-budget-experiment-v1.md),
+the no-latent diagnostic in
+[docs/jepa-single-factor-latent-v1.md](docs/jepa-single-factor-latent-v1.md),
+and the untouched final holdout plan in
+[docs/jepa-holdout-protocol-v1.md](docs/jepa-holdout-protocol-v1.md). This is
+model-based representation learning, not a policy and not HCI research.
 
 ## Docker
 

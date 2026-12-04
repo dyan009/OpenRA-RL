@@ -1,0 +1,30 @@
+match:
+  map_name: singles.oramap
+  bots: Multi0:rl-agent,Multi1:rl-agent
+  seed: 101
+  ticks_per_second: 25
+  observation_interval: 5
+  max_ticks: 300
+  fair_observation: true
+  reveal_spawns: false
+  max_wall_time_s: 120
+  output_dir: ~/.openra-rl/matches
+players:
+  - player_id: Multi0
+    kind: llm
+    name: Qwen-4B
+    llm:
+      base_url: http://127.0.0.1:8000/v1/chat/completions
+      model: qwen3.5-4b
+      temperature: 0.6
+      top_p: 0.9
+      max_tokens: 900
+      timeout_s: 60
+      profile: pure
+      attack_nudge: false
+      attack_nudge_min_units: 6
+      enable_thinking: false
+  - player_id: Multi1
+    kind: script
+    name: Script
+    script: {attack: true, army_size: 6, attack_interval_ticks: 60, target_units_first: true}

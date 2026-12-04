@@ -1,0 +1,33 @@
+# OpenRA-RL config for 8 parallel local games driven by a local vLLM server.
+#
+# Usage (launcher handles the per-agent env/log files):
+#   ./scripts/run_parallel_games.sh 8
+#
+# Each agent connects to the same local OpenRA server (port 8010); the server
+# creates one independent game session per WebSocket connection.
+
+prompts:
+  system_prompt_file: "examples/prompts/qwen35_parallel.txt"
+
+llm:
+  base_url: "http://localhost:8000/v1/chat/completions"
+  model: "qwen3.5-4b"
+  api_key: ""
+  max_tokens: 4096
+  temperature: 0.6
+  top_p: 0.95
+  request_timeout_s: 600.0            # 8 concurrent agents + long history
+  max_retries: 4
+  compression_strategy: "sliding_window"
+  keep_last_messages: 20              # Keep prompts small enough for 8-way batching
+  compression_trigger: 40
+  extra_headers: {}
+
+agent:
+  server_url: "http://localhost:8010"
+  max_turns: 500                      # Plenty of turns for a full game
+  max_time_s: 5400                    # 90-minute safety cap per agent
+  verbose: true
+  bench_upload: false
+  memory_enabled: false               # Avoid concurrent memory.json writes
+  checkpoint_interval: 3000

@@ -358,12 +358,14 @@ Lesson2: <specific lesson with timing target>
 Lesson3: <specific lesson (optional)>"""
 
 
-def parse_reflection_response(text: str) -> tuple[str, list[str]]:
+def parse_reflection_response(text: str | None) -> tuple[str, list[str]]:
     """Parse the LLM's reflection response into reflection text and lessons.
 
+    ``text`` may be None when a reasoning model returns no final content.
     Returns:
         (reflection_text, lessons_list)
     """
+    text = text or ""
     reflection = ""
     lessons = []
 

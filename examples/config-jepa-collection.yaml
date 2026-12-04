@@ -1,0 +1,47 @@
+# JEPA trajectory collection
+# ==========================
+# Scripted-policy data collection for world-model training.
+# Start the local server first: ./scripts/run_local_server.sh 8010
+
+collection:
+  output_dir: "~/.openra-rl/datasets/jepa-openra"
+  base_config: "config.yaml"
+  grpc_port: 9999
+
+  maps:
+    - "singles.oramap"
+    - "ore-gardens.oramap"
+    - "sudden-death.oramap"
+  opponents:
+    - "beginner"
+    - "rush"
+  policies:
+    balanced: 0.30
+    infantry_rush: 0.20
+    vehicle_push: 0.20
+    defensive: 0.15
+    exploration: 0.10
+    legal_random: 0.05
+
+  workers: 4
+  target_transitions: 10000
+  min_episodes: 20
+  max_episodes: 0
+
+  max_ticks_per_episode: 12000
+  max_transitions_per_episode: 1200
+  estimated_transitions_per_episode: 700
+  shard_size: 256
+  seed: 20261129
+  retry_limit: 2
+
+  normal_ticks: 25
+  combat_ticks: 5
+  movement_ticks: 50
+  idle_ticks: 100
+  attack_cooldown: 60
+  maneuver_cooldown: 300
+
+  make_splits: true
+  validate_after: true
+  min_free_gb: 5.0

@@ -2,7 +2,12 @@
 
 import pytest
 
-from openra_env.agent import _bench_export_policy, _format_llm_api_error, _sanitize_messages
+from openra_env.agent import (
+    _bench_export_policy,
+    _format_llm_api_error,
+    _parse_tool_call,
+    _sanitize_messages,
+)
 from openra_env.config import LLMConfig
 
 
@@ -246,3 +251,28 @@ class TestRunAgentPreflightAbort:
         assert "Aborting before game launch (no match started)." in out
         assert "Resetting environment (launching OpenRA)..." not in out
         assert client_constructed is False
+
+
+class TestParseToolCall:
+    """Tolerate malformed tool-call names emitted by smaller models."""
+
+    def test_normal_json_arguments(self):
+        name, args = _parse_tool_call(
+            {"function": {"name": "advance", "arguments": '{"ticks": 250}'}}
+        )
+        assert name == "advance"
+        assert args == {"ticks": 250}
+
+    def test_name_contains_arguments(self):
+        name, args = _parse_tool_call(
+            {"function": {"name": "advance(ticks=250)", "arguments": "{}"}}
+        )
+        assert name == "advance"
+        assert args == {"ticks": 250}
+
+    def test_raw_equals_arguments(self):
+        name, args = _parse_tool_call(
+            {"function": {"name": "advance", "arguments": "ticks=250"}}
+        )
+        assert name == "advance"
+        assert args == {"ticks": 250}

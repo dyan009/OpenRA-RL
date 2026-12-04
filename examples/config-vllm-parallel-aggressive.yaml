@@ -1,0 +1,45 @@
+# OpenRA-RL config for 8 parallel local games with an aggressive attack prompt.
+# Run: CONFIG=examples/config-vllm-parallel-aggressive.yaml \
+#      ./scripts/run_parallel_games.sh 8 1000 0
+
+prompts:
+  system_prompt_file: "examples/prompts/qwen35_aggressive.txt"
+
+llm:
+  base_url: "http://localhost:8000/v1/chat/completions"
+  model: "qwen3.5-4b"
+  api_key: ""
+  max_tokens: 4096
+  temperature: 0.6
+  top_p: 0.95
+  request_timeout_s: 600.0
+  max_retries: 4
+  compression_strategy: "sliding_window"
+  keep_last_messages: 20
+  compression_trigger: 40
+  extra_headers: {}
+
+agent:
+  server_url: "http://localhost:8010"
+  max_turns: 1000
+  max_time_s: 0                     # 0 = unlimited
+  verbose: true
+  bench_upload: false
+  memory_enabled: false
+  checkpoint_interval: 3000
+
+forced_attack:
+  enabled: true
+  min_combat_units: 10
+  interval_turns: 10
+  building_priority:
+    - fact
+    - proc
+    - powr
+    - barr
+    - tent
+    - weap
+    - fix
+    - dome
+    - afld
+    - stek

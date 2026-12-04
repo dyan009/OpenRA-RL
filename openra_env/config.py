@@ -34,6 +34,23 @@ class GameConfig(BaseModel):
     max_wall_time_s: int = 0  # 0 = unlimited
 
 
+class RecordingConfig(BaseModel):
+    """Trajectory recording for world-model / JEPA training.
+
+    When enabled, the server writes action-conditioned transitions
+    ``(observation_t, commands_t, observation_{t+1})`` to ``output_dir``.
+    Recording happens inside the environment, so it covers LLM tool calls,
+    harness-forced attacks, and scripted agents alike.
+    """
+
+    enabled: bool = False
+    output_dir: str = "~/.openra-rl/trajectories"
+    shard_size: int = 256  # transitions per shard directory
+    min_tick_delta: int = 1  # skip transitions shorter than this (0 = keep all)
+    max_frames_per_episode: int = 0  # 0 = unlimited
+    store_spatial: bool = True
+
+
 class OpponentConfig(BaseModel):
     # bot_type: difficulty tiers (beginner/easy/medium/hard/brutal)
     # or raw OpenRA play styles (rush/normal/turtle/naval)
@@ -161,6 +178,25 @@ class AgentConfig(BaseModel):
     memory_dir: str = "~/.openra-rl/memory"  # Directory for memory.json
     memory_max_entries: int = 5  # Max episodes injected into system prompt
     checkpoint_interval: int = 3000  # Ticks between in-game checkpoints (0 = disabled)
+
+
+class ForcedAttackConfig(BaseModel):
+    """Harness-level attack enforcement.
+
+    When enabled, the agent loop periodically orders all combat units to
+    attack a visible enemy building, or to march to the estimated enemy base
+    when no buildings are visible. This is independent of the LLM's choices.
+    """
+
+    enabled: bool = False
+    min_combat_units: int = 10
+    interval_turns: int = 10
+    building_priority: list[str] = Field(
+        default_factory=lambda: [
+            "fact", "proc", "powr", "barr", "tent", "weap",
+            "fix", "dome", "afld", "stek", "tsla", "sam",
+        ]
+    )
 
 
 class AlertPromptsConfig(BaseModel):
@@ -296,6 +332,7 @@ class OpenRARLConfig(BaseModel):
     """Root configuration for the OpenRA-RL system."""
 
     game: GameConfig = Field(default_factory=GameConfig)
+    recording: RecordingConfig = Field(default_factory=RecordingConfig)
     opponent: OpponentConfig = Field(default_factory=OpponentConfig)
     planning: PlanningConfig = Field(default_factory=PlanningConfig)
     reward: RewardConfig = Field(default_factory=RewardConfig)
@@ -304,6 +341,7 @@ class OpenRARLConfig(BaseModel):
     alerts: AlertsConfig = Field(default_factory=AlertsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
+    forced_attack: ForcedAttackConfig = Field(default_factory=ForcedAttackConfig)
     prompts: PromptsConfig = Field(default_factory=PromptsConfig)
 
     @model_validator(mode="after")
@@ -399,6 +437,12 @@ _ENV_VAR_MAP: list[tuple[str, str]] = [
     # game
     ("OPENRA_PATH", "game.openra_path"),
     ("RECORD_REPLAYS", "game.record_replays"),
+    # trajectory recording (JEPA / world models)
+    ("RECORD_TRAJECTORIES", "recording.enabled"),
+    ("TRAJECTORY_DIR", "recording.output_dir"),
+    ("TRAJECTORY_SHARD_SIZE", "recording.shard_size"),
+    ("TRAJECTORY_MIN_DT", "recording.min_tick_delta"),
+    ("TRAJECTORY_MAX_FRAMES", "recording.max_frames_per_episode"),
     # opponent
     ("BOT_TYPE", "opponent.bot_type"),
     ("AI_SLOT", "opponent.ai_slot"),

@@ -1,0 +1,22 @@
+# Synchronous AdvanceMatch baseline: both players decide for the same tick,
+# then one shared tick budget is advanced and both observations are published.
+match:
+  map_name: singles.oramap
+  bots: "Multi0:rl-agent,Multi1:rl-agent"
+  seed: 42
+  real_time: false
+  observation_interval: 5
+  advance_ticks: 5
+  max_ticks: 5000
+  max_wall_time_s: 180
+  fair_observation: true
+  reveal_spawns: false
+  output_dir: ~/.openra-rl/matches
+
+players:
+  - player_id: Multi0
+    kind: script
+    name: Script-A
+  - player_id: Multi1
+    kind: script
+    name: Script-B

@@ -1,0 +1,21 @@
+match:
+  map_name: m6-elimination.oramap
+  bots: Multi0:rl-agent,Multi1:rl-agent
+  seed: 303
+  real_time: false
+  observation_interval: 5
+  advance_ticks: 5
+  max_ticks: 12000
+  max_wall_time_s: 600
+  fair_observation: true
+  reveal_spawns: true
+  output_dir: ~/.openra-rl/matches
+players:
+  - player_id: Multi0
+    kind: script
+    name: Attacker
+    script: {attack: true, army_size: 4, attack_interval_ticks: 30, target_units_first: true}
+  - player_id: Multi1
+    kind: script
+    name: PassiveDefender
+    script: {attack: false, build_army: false}
